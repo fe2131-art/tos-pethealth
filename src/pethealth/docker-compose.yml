@@ -1,0 +1,120 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # PetHealth Tracker 1.5.0 is a self-hosted medical record for
+    # your pets: vet visits, prescriptions, lab results, vaccines,
+    # parasite treatments, weight and expenses in one place, with
+    # reminders before anything is due, at http://<NAS>:19158
+    # (3001 inside the container). Packaged unmodified from the
+    # upstream author's official Docker Hub image
+    # martitoci/pethealth:1.5.0, version-pinned for amd64 and
+    # arm64 (verified from the Docker Hub API), not latest. The
+    # image is about 74 MB per architecture. Licence: MIT
+    # (upstream LICENSE bundled verbatim as
+    # upstream-LICENSE.txt). This package is not affiliated with
+    # or endorsed by the upstream project.
+    # One container; all state lives in the one app data folder
+    # below, so no external database or service is needed. The
+    # embedded SQLite database, uploads and backups live at
+    # /app/data inside the container.
+    image: martitoci/pethealth:1.5.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # Web UI only (3001 inside the container) at
+    # http://<NAS>:19158. Plain HTTP. The upstream author states
+    # the app is not meant to be exposed to the internet and has
+    # not had a security audit, so keep port 19158 on a trusted
+    # LAN only and never expose it directly to the internet; reach
+    # it from outside through a VPN instead (see the .lang).
+    ports:
+      - "19158:3001"
+    # App data folder: the SQLite database, uploads, automatic
+    # backups and the generated secret below. Back the whole
+    # folder up; deleting it deletes the pets, the records and
+    # every account in it.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data:/app/data
+    # Configuration by environment only; no credential is set
+    # here. ALLOW_REGISTRATION=false keeps sign-up closed (only
+    # the admin creates further users); SEED_DEMO=false keeps the
+    # first start free of demo pets (the upstream default seeds
+    # four demo pets). No SMTP variables are set, so email
+    # reminders stay off unless you configure an SMTP server
+    # yourself. The JWT_SECRET is NOT set here: the entrypoint
+    # below generates it on first start (see there).
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - PORT=3001
+      - DATA_DIR=/app/data
+      - ALLOW_REGISTRATION=false
+      - SEED_DEMO=false
+      - LOGIN_RATE_LIMIT=10
+      - BACKUP_INTERVAL_HOURS=24
+      - BACKUP_KEEP=7
+    # The image runs as the unprivileged "node" user (uid 1000)
+    # by default and its server listens on 3001, which an
+    # unprivileged user can bind, so no root is needed at all:
+    # no root exemption, no extra capabilities, no privileged
+    # mode, no host networking, no devices. The entrypoint below
+    # only generates the JWT_SECRET on first start (random 64
+    # hex characters, saved mode 600 in the app data folder as
+    # .secrets/jwt-secret.txt, reused on later starts, never
+    # logged) and then execs the image's own server. The server
+    # refuses to start without a JWT_SECRET of at least 32
+    # characters, so a missing or unreadable secret file fails
+    # loudly instead of starting insecurely.
+    # Sign in as admin with the default password admin123; the
+    # server forces a new password before anything else can be
+    # used (enforced server-side: every API route except the
+    # password change returns 403 until the password is changed),
+    # so the default password never stays in service. Change it
+    # on first login. The calendar feed is only created when a
+    # signed-in user asks for it in My account, so nothing leaves
+    # the NAS by default. This is disclosed in the .lang in all
+    # 26 languages.
+    user: "1000:1000"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mkdir -p /app/data/.secrets
+        if [ ! -s /app/data/.secrets/jwt-secret.txt ]; then
+          head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /app/data/.secrets/jwt-secret.txt
+          chmod 600 /app/data/.secrets/jwt-secret.txt
+        fi
+        JWT_SECRET=$(cat /app/data/.secrets/jwt-secret.txt)
+        export JWT_SECRET
+        exec node src/index.js
+    # Third-party connection disclosure: by default the server
+    # sends nothing out and makes no update check and no
+    # telemetry. Email reminders are off (no SMTP server is
+    # configured in this package) and only start if you
+    # configure an SMTP server yourself; the calendar feed is a
+    # per-user link that a signed-in user creates on purpose,
+    # and calendar apps pull from this NAS, the server pushes
+    # nothing. Privacy: pets, medical records, accounts
+    # (passwords stored hashed in the SQLite database) and
+    # uploads stay on this NAS; anyone who can read the app data
+    # folder can read them, so keep the LAN trusted and back the
+    # folder up. This is disclosed in the .lang in all 26
+    # languages.
+    healthcheck:
+      # /api/health answers 200 once the server is up; it needs
+      # no account. The image ships wget and uses this same probe
+      # as its own HEALTHCHECK (verified live). Proxy variables
+      # are unset first so the probe always goes directly to
+      # loopback even if the host environment defines a proxy.
+      # First boot takes only a few seconds (SQLite migrations
+      # on first start), hence the short start period.
+      test: ["CMD-SHELL", "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; wget -qO- http://127.0.0.1:3001/api/health > /dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+x-app-meta:
+  web:
+    port: 19158
+    protocol: http
